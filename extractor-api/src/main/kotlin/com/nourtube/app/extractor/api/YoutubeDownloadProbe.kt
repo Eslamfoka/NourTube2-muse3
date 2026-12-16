@@ -34,4 +34,6 @@ data class YoutubeTrack(
     val bitrate: Int?,
     /** True for muxed (video + audio in one file) streams. */
     val hasAudio: Boolean,
+    /** True when this audio track is the video's original language (never a dub). */
+    val isOriginalAudio: Boolean = false,
 )

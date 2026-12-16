@@ -24,7 +24,12 @@ internal const val YOUTUBE_CHUNK_BYTES: Long = 5L * 1024 * 1024
  * segments use a longer path and are already small; every other site is left alone.
  */
 internal fun youtubeFileLength(host: String?, path: String?, query: String?): Long? {
-    if (host == null || !host.endsWith(".googlevideo.com", ignoreCase = true)) return null
+    if (host == null ||
+        !(host.equals("googlevideo.com", ignoreCase = true) ||
+            host.endsWith(".googlevideo.com", ignoreCase = true))
+    ) {
+        return null
+    }
     if (path != "/videoplayback") return null
     return query?.split('&')
         ?.firstOrNull { it.startsWith("clen=") }
@@ -67,7 +72,9 @@ internal class ChunkedRangeReader(
                 openNextChunk()
             }
             val n = upstream.read(buffer, offset, minOf(length.toLong(), chunkEnd - position).toInt())
-            if (n != -1) {
+            // Muse 3: a 0-byte read is not progress; returning it can spin the extractor.
+            // Treat it like the connection ending early, handled just below.
+            if (n > 0) {
                 position += n
                 return n
             }

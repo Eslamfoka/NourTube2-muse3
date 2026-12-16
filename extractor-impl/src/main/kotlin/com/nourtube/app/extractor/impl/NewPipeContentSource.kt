@@ -60,6 +60,7 @@ class NewPipeContentSource @Inject constructor(
     private val newPipeInitializer: NewPipeInitializer,
     private val streamInfoCache: StreamInfoCache,
     private val vpnState: VpnState,
+    private val ytDlpFallback: YtDlpPlaybackFallback,
 ) : ContentSource {
 
     override suspend fun fetchHome(): AppResult<List<Video>> = withContext(Dispatchers.IO) {
@@ -107,7 +108,7 @@ class NewPipeContentSource @Inject constructor(
             val searchInfo = SearchInfo.getInfo(service, searchQuery)
             // Search results can include non-video items (channels, playlists); this app's Video
             // model has no representation for those, so they're filtered out and discarded here.
-            val items = searchInfo.relatedItems
+            val items = searchInfo.relatedItems.orEmpty()
             AppResult.Success(items.filterIsInstance<StreamInfoItem>().mapNotNull(::toVideo))
         } catch (e: IOException) {
             AppResult.Failure(AppError("Search failed for query=\"$query\"", e))
@@ -222,13 +223,23 @@ class NewPipeContentSource @Inject constructor(
         withContext(Dispatchers.IO) {
             val streamInfo = streamInfoCache.get(videoId)
                 .getOrElse { error ->
+                    // Muse 3: when the primary client was refused (VPN exit address and
+                    // friends), the player now plays through the yt-dlp fallback — the info
+                    // panel must not keep showing the refusal underneath a playing video.
+                    // The fallback answer is shared with the resolver, so this is one fetch.
+                    val kind = classifyExtractionFailure(error)
+                    if (shouldTryYtDlpFallback(kind)) {
+                        ytDlpFallback.info(videoId).getOrNull()?.let { info ->
+                            return@withContext AppResult.Success(info.toVideoDetails(videoId))
+                        }
+                    }
                     return@withContext AppResult.Failure(
                         AppError(
                             videoDetailsErrorMessage(error, vpnState.isActive()),
                             error as? Exception,
                             videoDetailsErrorHeadline(error),
                             // Carried so the screen can show this in the app's language (AppError).
-                            classifyExtractionFailure(error),
+                            kind,
                         ),
                     )
                 }
@@ -260,9 +271,13 @@ class NewPipeContentSource @Inject constructor(
                     AppResult.Success(comments)
                 }
             } catch (e: IOException) {
-                AppResult.Failure(AppError("Failed to fetch comments for videoId=\"$videoId\"", e))
+                AppResult.Failure(
+                    AppError(videoDetailsErrorMessage(e, vpnState.isActive()), e, failureKind = classifyExtractionFailure(e)),
+                )
             } catch (e: ExtractionException) {
-                AppResult.Failure(AppError("Failed to fetch comments for videoId=\"$videoId\"", e))
+                AppResult.Failure(
+                    AppError(videoDetailsErrorMessage(e, vpnState.isActive()), e, failureKind = classifyExtractionFailure(e)),
+                )
             }
         }
 
@@ -278,7 +293,7 @@ class NewPipeContentSource @Inject constructor(
         // `getExtractorById()` returns a raw (unparameterized) `KioskExtractor`, so filtering
         // defensively here (rather than trusting the erased/raw item type) is both necessary from
         // Kotlin's point of view and matches this app's `search` handling.
-        val items = kioskExtractor.initialPage.items
+        val items = kioskExtractor.initialPage.items.orEmpty()
         Result.success(items.filterIsInstance<StreamInfoItem>().mapNotNull(::toVideo))
     } catch (e: IOException) {
         Result.failure(e)

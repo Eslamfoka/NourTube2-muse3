@@ -64,6 +64,7 @@ class NewPipeStreamResolver @Inject constructor(
     private val externalVideoRegistry: ExternalVideoRegistry,
     private val streamInfoCache: StreamInfoCache,
     private val vpnState: VpnState,
+    private val ytDlpFallback: YtDlpPlaybackFallback,
 ) : StreamResolver {
 
     override suspend fun resolveStream(videoId: String, audioOnly: Boolean): AppResult<Stream> {
@@ -89,21 +90,58 @@ class NewPipeStreamResolver @Inject constructor(
             ExternalIdOutcome.NotExternal -> Unit
         }
         return withContext(Dispatchers.IO) {
-            fetchStreamInfo(videoId).fold(
+            val fetched = fetchStreamInfo(videoId)
+            val primary = fetched.fold(
                 onSuccess = { streamInfo -> streamFromInfo(videoId, streamInfo, audioOnly) },
-                onFailure = {
-                    AppResult.Failure(
-                        AppError(
-                            videoDetailsErrorMessage(it, vpnState.isActive()),
-                            it as? Exception,
-                            videoDetailsErrorHeadline(it),
-                            // Carried so the player can show this in the app's language rather
-                            // than the English these two helpers must return (see AppError).
-                            classifyExtractionFailure(it),
-                        ),
-                    )
-                },
+                onFailure = { failureResult(it) },
             )
+            if (primary is AppResult.Success) return@withContext primary
+            // Muse 3: YouTube refusing the primary client (VPN exit address, rate limit,
+            // unreadable answer) is not the end — yt-dlp asks as other clients and often
+            // still gets playable URLs from the same address. See YtDlpPlaybackFallback.
+            // A genuinely unavailable video keeps its honest failure without the long wait.
+            val kind = fetched.exceptionOrNull()?.let { classifyExtractionFailure(it) }
+            if (kind != null && !shouldTryYtDlpFallback(kind)) return@withContext primary
+            fallbackStream(videoId, audioOnly) ?: primary
+        }
+    }
+
+    private fun failureResult(error: Throwable): AppResult.Failure = AppResult.Failure(
+        AppError(
+            videoDetailsErrorMessage(error, vpnState.isActive()),
+            error as? Exception,
+            videoDetailsErrorHeadline(error),
+            // Carried so the player can show this in the app's language rather
+            // than the English these two helpers must return (see AppError).
+            classifyExtractionFailure(error),
+        ),
+    )
+
+    /**
+     * One stream from the yt-dlp fallback, or null when the fallback also has nothing.
+     * Audio-only takes the original-language track. Video takes the single-file URL only:
+     * this path feeds cast and direct download, which cannot merge separate video+audio
+     * files, and on a multi-language video that file is withheld rather than risk a dub.
+     */
+    private suspend fun fallbackStream(videoId: String, audioOnly: Boolean): AppResult<Stream>? {
+        val info = ytDlpFallback.info(videoId).getOrNull() ?: return null
+        return if (audioOnly) {
+            info.audioUrl?.let { url ->
+                AppResult.Success(
+                    Stream(
+                        videoId = videoId,
+                        streamUrl = url,
+                        mimeType = info.audioMimeType ?: "audio/mp4",
+                        isAudioOnly = true,
+                    ),
+                )
+            }
+        } else {
+            info.muxedUrl?.let { url ->
+                AppResult.Success(
+                    Stream(videoId = videoId, streamUrl = url, mimeType = "video/mp4", isAudioOnly = false),
+                )
+            }
         }
     }
 
@@ -128,28 +166,30 @@ class NewPipeStreamResolver @Inject constructor(
         return withContext(Dispatchers.IO) {
             // Drop the cached entry first when the caller demands a genuinely fresh fetch, so the
             // re-resolve cannot be served the very links that were just refused.
-            if (forceRefresh) streamInfoCache.invalidate(videoId)
-            fetchStreamInfo(videoId).fold(
+            if (forceRefresh) {
+                streamInfoCache.invalidate(videoId)
+                ytDlpFallback.invalidate(videoId)
+            }
+            val fetched = fetchStreamInfo(videoId)
+            val primary = fetched.fold(
                 onSuccess = { streamInfo -> optionsFromInfo(streamInfo) },
-                onFailure = {
-                    AppResult.Failure(
-                        AppError(
-                            videoDetailsErrorMessage(it, vpnState.isActive()),
-                            it as? Exception,
-                            videoDetailsErrorHeadline(it),
-                            // Carried so the player can show this in the app's language rather
-                            // than the English these two helpers must return (see AppError).
-                            classifyExtractionFailure(it),
-                        ),
-                    )
-                },
+                onFailure = { failureResult(it) },
             )
+            if (primary is AppResult.Success) return@withContext primary
+            // Muse 3: fall back to yt-dlp when the primary client was refused (VPN exit
+            // address / rate limit / unreadable answer) or offered nothing playable. A
+            // genuinely unavailable video keeps its honest failure without the long wait.
+            val kind = fetched.exceptionOrNull()?.let { classifyExtractionFailure(it) }
+            if (kind != null && !shouldTryYtDlpFallback(kind)) return@withContext primary
+            val info = ytDlpFallback.info(videoId, forceRefresh).getOrNull()
+                ?: return@withContext primary
+            if (info.variants.isEmpty()) primary else AppResult.Success(info.toStreamOptions())
         }
     }
 
     private fun streamFromInfo(videoId: String, streamInfo: StreamInfo, audioOnly: Boolean): AppResult<Stream> =
         if (audioOnly) {
-            val audioStream = bestAudioStream(streamInfo.audioStreams)
+            val audioStream = bestAudioStream(streamInfo.audioStreams.orEmpty())
             if (audioStream == null) {
                 AppResult.Failure(AppError("This one has no audio-only version to play or download."))
             } else {
@@ -163,7 +203,7 @@ class NewPipeStreamResolver @Inject constructor(
                 )
             }
         } else {
-            val videoStream = bestVideoStream(streamInfo.videoStreams)
+            val videoStream = bestVideoStream(streamInfo.videoStreams.orEmpty())
             if (videoStream == null) {
                 AppResult.Failure(AppError(NO_MUXED_STREAM_MESSAGE))
             } else {

@@ -34,8 +34,9 @@ private fun StreamInfo.toDownloadInfo(videoId: String) = YoutubeDownloadInfo(
     thumbnailUrl = bestThumbnailUrl(thumbnails).ifBlank { null },
     durationSeconds = duration.takeIf { it > 0 },
     uploader = uploaderName,
-    videoTracks = (videoOnlyStreams.map { it.toTrack(hasAudio = false) } + videoStreams.map { it.toTrack(hasAudio = true) }),
-    audioTracks = audioStreams.map { it.toTrack() },
+    videoTracks = (videoOnlyStreams.orEmpty().map { it.toTrack(hasAudio = false) } +
+        videoStreams.orEmpty().map { it.toTrack(hasAudio = true) }),
+    audioTracks = audioStreams.orEmpty().map { it.toTrack() },
 )
 
 private fun VideoStream.toTrack(hasAudio: Boolean) = YoutubeTrack(
@@ -52,6 +53,9 @@ private fun AudioStream.toTrack() = YoutubeTrack(
     sizeBytes = runCatching { itagItem?.contentLength }.getOrNull()?.takeIf { it > 0 },
     bitrate = averageBitrate.takeIf { it > 0 } ?: bitrate.takeIf { it > 0 },
     hasAudio = true,
+    // Muse 3: carry the original-track verdict into the quality sheet so its size estimate
+    // and its yt-dlp selector both aim at the original language, never a dub.
+    isOriginalAudio = originalAudioRank(audioTrackType, audioTrackName) == 0,
 )
 
 private val SHORTS_LIVE_EMBED = Regex("""youtube\.com/(?:shorts|live|embed)/([A-Za-z0-9_-]{11})""")

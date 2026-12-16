@@ -1,3 +1,0 @@
-docs: HANDOFF for v1.15.2 (86) — shipped, gates and live verification
-
-Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>

@@ -23,7 +23,8 @@ internal class OkHttpNewPipeDownloader(
 ) : Downloader() {
 
     override fun execute(request: NewPipeRequest): NewPipeResponse {
-        val contentType = request.headers()["Content-Type"]?.firstOrNull()?.toMediaTypeOrNull()
+        val headers = request.headers().orEmpty()
+        val contentType = headers["Content-Type"]?.firstOrNull()?.toMediaTypeOrNull()
 
         // OkHttp's Builder.url() throws an unchecked IllegalArgumentException on a malformed URL.
         // That's neither IOException nor ExtractionException, so it would escape the callers'
@@ -47,12 +48,20 @@ internal class OkHttpNewPipeDownloader(
 
         // Request's own contract: "Any default headers should be overridden by these" -- remove
         // any header of the same name OkHttp might set by default before adding the caller's.
-        for ((name, values) in request.headers()) {
-            okHttpRequestBuilder.removeHeader(name)
-            values.forEach { value -> okHttpRequestBuilder.addHeader(name, value) }
+        // Muse 3: an illegal header name/value makes OkHttp throw IllegalArgumentException,
+        // which is neither IOException nor ExtractionException and would escape the callers'
+        // failure handling as a crash. Convert it like the malformed-URL case above.
+        val okHttpRequest = try {
+            for ((name, values) in headers) {
+                okHttpRequestBuilder.removeHeader(name)
+                values.forEach { value -> okHttpRequestBuilder.addHeader(name, value) }
+            }
+            okHttpRequestBuilder.build()
+        } catch (e: IllegalArgumentException) {
+            throw IOException("Malformed request header for ${request.url()}", e)
         }
 
-        client.newCall(okHttpRequestBuilder.build()).execute().use { response ->
+        client.newCall(okHttpRequest).execute().use { response ->
             return NewPipeResponse(
                 response.code,
                 response.message,

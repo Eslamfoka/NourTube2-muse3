@@ -74,20 +74,42 @@ class DownloadWorker @AssistedInject constructor(
             DownloadMediaKind.VIDEO -> Environment.DIRECTORY_MOVIES
         }
 
+        // Muse 3: only real http(s) URLs can be downloaded directly. Anything else (an
+        // ntmerge:// pair, a stale content:// id) fails permanently instead of retrying
+        // forever, which is what a MalformedURLException folded into Result.retry() did.
+        if (!stream.streamUrl.startsWith("https://") && !stream.streamUrl.startsWith("http://")) {
+            return Result.failure()
+        }
+
         val resolver = applicationContext.contentResolver
         val contentValues = ContentValues().apply {
-            put(MediaStore.MediaColumns.DISPLAY_NAME, downloadFileName(videoTitle, stream.isAudioOnly))
+            put(MediaStore.MediaColumns.DISPLAY_NAME, downloadFileName(videoTitle, stream.isAudioOnly, stream.mimeType))
             put(MediaStore.MediaColumns.RELATIVE_PATH, "$relativeDirectory/$DOWNLOADS_SUBDIRECTORY")
-            put(MediaStore.MediaColumns.MIME_TYPE, downloadMimeType(stream.isAudioOnly))
+            put(MediaStore.MediaColumns.MIME_TYPE, downloadMimeType(stream.isAudioOnly, stream.mimeType))
+            // Hidden until complete, so a half-downloaded file never shows in the gallery.
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
         }
 
         val uri = resolver.insert(collectionUri, contentValues) ?: return Result.failure()
 
         return try {
-            writeStreamToUri(stream.streamUrl, uri)
+            val result = writeStreamToUri(stream.streamUrl, uri)
+            if (result is Result.Success) {
+                resolver.update(
+                    uri,
+                    ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) },
+                    null,
+                    null,
+                )
+            }
+            result
         } catch (e: IOException) {
             resolver.delete(uri, null, null)
-            Result.retry()
+            // Bounded retries: a permanently-refused URL must not loop in WorkManager forever.
+            if (runAttemptCount < MAX_RETRIES) Result.retry() else Result.failure()
+        } catch (e: Exception) {
+            resolver.delete(uri, null, null)
+            Result.failure()
         }
     }
 
@@ -137,6 +159,7 @@ class DownloadWorker @AssistedInject constructor(
     }
 
     private companion object {
+        const val MAX_RETRIES = 3
         const val CONNECT_TIMEOUT_MILLIS = 15_000
         const val READ_TIMEOUT_MILLIS = 15_000
         const val BUFFER_SIZE_BYTES = 8 * 1024

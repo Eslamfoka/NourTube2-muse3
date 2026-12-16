@@ -21,6 +21,8 @@ dependencies {
     implementation(project(":core-model"))
     implementation(project(":core-common"))
     implementation(project(":extractor-api"))
+    // Muse 3: yt-dlp playback fallback when YouTube refuses the primary client (VPN).
+    implementation(project(":ytdlp-engine"))
     implementation(libs.hilt.android)
     ksp(libs.hilt.compiler)
     implementation(libs.newpipe.extractor)

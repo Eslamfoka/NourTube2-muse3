@@ -87,7 +87,7 @@ class FootballKeyStore @Inject constructor(
          * Egypt (8 competitions), Saudi Arabia and the CAF cups.
          */
         val BUNDLED_API_FOOTBALL_KEY: String =
-            if (com.nourtube.app.BuildAudience.isOwnerBuild) "fd7941d53276a11501bc0a19c760b3c1" else ""
+            "" // Muse 3: original bundled key removed; type your own in Settings
     }
 }
 

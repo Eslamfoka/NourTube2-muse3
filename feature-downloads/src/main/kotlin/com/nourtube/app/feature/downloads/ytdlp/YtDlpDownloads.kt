@@ -108,7 +108,12 @@ class YtDlpDownloads @Inject constructor(
             key = UUID.randomUUID().toString(),
             sourceUrl = url,
             title = title,
-            formatSelector = if (audioOnly) "ba/b" else "bv*+ba/b",
+            // Muse 3: original-language audio first, never an AI dub (see buildQualityOptions).
+            formatSelector = if (audioOnly) {
+                "ba[format_note*=original]/ba/b"
+            } else {
+                "bv*+ba[format_note*=original]/bv*+ba/b"
+            },
             audioOnly = audioOnly,
             infoJsonPath = null,
             estimatedBytes = null,
@@ -126,12 +131,15 @@ class YtDlpDownloads @Inject constructor(
         if (job.paused || job.savedUri != null) return
         // Mark first: the worker sees cancellation and must not treat it as a user cancel.
         store.update(key) { it.copy(paused = true) }
-        workManager.cancelWorkById(UUID.fromString(job.workId))
+        cancelWork(job.workId)
     }
 
     override fun resume(key: String) {
         val job = store.get(key) ?: return
         if (job.savedUri != null) return
+        // Muse 3: resuming a job that is not paused started a second worker writing the same
+        // folder/.part file as the first. Only a paused job may resume.
+        if (!job.paused) return
         val newWorkId = startWork(job)
         registry.replaceWorkId(job.workId, newWorkId)
         store.update(key) { it.copy(paused = false, workId = newWorkId.toString()) }
@@ -141,7 +149,7 @@ class YtDlpDownloads @Inject constructor(
         val job = store.get(key) ?: return
         store.remove(key)
         registry.remove(job.workId)
-        workManager.cancelWorkById(UUID.fromString(job.workId))
+        cancelWork(job.workId)
         jobDir(context, key).deleteRecursively()
     }
 
@@ -170,6 +178,12 @@ class YtDlpDownloads @Inject constructor(
         store.remove(key)
         registry.remove(job.workId)
         jobDir(context, key).deleteRecursively()
+    }
+
+    /** Muse 3: a stored work id that is blank/corrupt must not crash pause/cancel. */
+    private fun cancelWork(workId: String) {
+        runCatching { UUID.fromString(workId) }.getOrNull()
+            ?.let { workManager.cancelWorkById(it) }
     }
 
     private fun startWork(job: LinkJob): UUID {

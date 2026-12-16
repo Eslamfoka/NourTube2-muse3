@@ -5,6 +5,8 @@ package com.nourtube.app
  * separately from `BundledIptvAccount.isPreconfigured`.
  */
 object BuildAudience {
-    const val ID: String = "personal"
-    val isOwnerBuild: Boolean = true
+    // Muse 3 variant: not the owner's build. This keeps the owner dashboard closed and
+    // every owner-only bundled key inactive in this variant.
+    const val ID: String = "muse3"
+    val isOwnerBuild: Boolean = false
 }

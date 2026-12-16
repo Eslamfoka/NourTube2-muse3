@@ -35,7 +35,13 @@ fun downloadMediaKind(isAudioOnly: Boolean): DownloadMediaKind =
  * and this routing plumbing — is shaped correctly for when a real extractor resolves an actual
  * audio-only container.
  */
-fun downloadMimeType(isAudioOnly: Boolean): String = if (isAudioOnly) "audio/mp4" else "video/mp4"
+fun downloadMimeType(isAudioOnly: Boolean, streamMimeType: String? = null): String {
+    // Muse 3: record what was actually downloaded. An Opus/WebM audio track saved as
+    // audio/mp4 (.m4a) is refused by some players even though the bytes are fine.
+    val known = streamMimeType?.substringBefore(';')?.trim()?.lowercase()
+    if (known != null && '/' in known && known != "application/octet-stream") return known
+    return if (isAudioOnly) "audio/mp4" else "video/mp4"
+}
 
 /**
  * Builds the display filename for a downloaded file, sanitizing [videoTitle] for filesystem
@@ -44,13 +50,21 @@ fun downloadMimeType(isAudioOnly: Boolean): String = if (isAudioOnly) "audio/mp4
  * Extracted as a pure function — mirrors the established `ScreenshotSaver.screenshotFileName`
  * pattern in `:player` — so sanitization stays unit-testable without touching MediaStore.
  */
-fun downloadFileName(videoTitle: String, isAudioOnly: Boolean): String {
+fun downloadFileName(videoTitle: String, isAudioOnly: Boolean, streamMimeType: String? = null): String {
     val sanitizedTitle = videoTitle
         .trim()
         .replace(INVALID_FILENAME_CHARS, "_")
         .ifBlank { "download" }
         .take(MAX_SANITIZED_TITLE_LENGTH)
-    val extension = if (isAudioOnly) "m4a" else "mp4"
+    val extension = when (streamMimeType?.substringBefore(';')?.trim()?.lowercase()) {
+        "audio/webm", "video/webm" -> "webm"
+        "audio/opus" -> "opus"
+        "audio/mpeg" -> "mp3"
+        "audio/ogg" -> "ogg"
+        "audio/mp4", "audio/aac" -> "m4a"
+        "video/mp4" -> "mp4"
+        else -> if (isAudioOnly) "m4a" else "mp4"
+    }
     return "$sanitizedTitle.$extension"
 }
 

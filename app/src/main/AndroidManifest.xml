@@ -2,6 +2,9 @@
     xmlns:tools="http://schemas.android.com/tools">
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Muse 3: VPN/network detection reads ConnectivityManager; declare it instead of
+         relying on it merging in transitively from a library manifest. -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- Cast to TV (DLNA): ACCESS_WIFI_STATE + CHANGE_WIFI_MULTICAST_STATE are what allow the
          MulticastLock that SSDP discovery needs. Both are normal permissions - no runtime
          prompt, and nothing here reads the user's location or network contents. -->

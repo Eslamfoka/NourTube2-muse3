@@ -57,14 +57,17 @@ class YtDlpDownloadWorker @AssistedInject constructor(
     override suspend fun doWork(): Result {
         val sourceUrl = inputData.getString(KEY_SOURCE_URL) ?: return Result.failure()
         val title = inputData.getString(KEY_TITLE).orEmpty().ifBlank { sourceUrl }
-        val selector = inputData.getString(KEY_FORMAT) ?: "bv*+ba/b"
+        val selector = inputData.getString(KEY_FORMAT)
+            ?: "bv*+ba[format_note*=original]/bv*+ba/b"
         val audioOnly = inputData.getBoolean(KEY_AUDIO_ONLY, false)
         val estimatedBytes = inputData.getLong(KEY_ESTIMATED_BYTES, -1L)
 
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return fail(YtDlpFailure.UNKNOWN)
 
         // Free-space check before starting. The temp copy and the MediaStore copy both live on internal storage.
-        if (estimatedBytes > 0 && freeBytes() < estimatedBytes * 2 + SPACE_MARGIN_BYTES) {
+        // Muse 3: estimatedBytes * 2 overflows for absurd estimates and wrapped negative,
+        // waving the download through the space check. Compare without multiplying.
+        if (estimatedBytes > 0 && freeBytes() / 2 < estimatedBytes + SPACE_MARGIN_BYTES / 2) {
             return fail(YtDlpFailure.NO_SPACE)
         }
 
@@ -127,9 +130,12 @@ class YtDlpDownloadWorker @AssistedInject constructor(
         val resolver = applicationContext.contentResolver
         return runCatching {
             val parent = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
-            val target = DocumentsContract.createDocument(resolver, parent, mimeForExtension(ext), ytDlpFileName(title, ext))!!
+            val target = DocumentsContract.createDocument(resolver, parent, mimeForExtension(ext), ytDlpFileName(title, ext))
+                ?: return@runCatching null
             try {
-                resolver.openOutputStream(target)!!.use { out -> file.inputStream().use { it.copyTo(out, 256 * 1024) } }
+                val out = resolver.openOutputStream(target)
+                    ?: throw java.io.IOException("Could not open the chosen folder for writing")
+                out.use { stream -> file.inputStream().use { it.copyTo(stream, 256 * 1024) } }
             } catch (e: Exception) {
                 runCatching { DocumentsContract.deleteDocument(resolver, target) }
                 throw e
@@ -152,7 +158,9 @@ class YtDlpDownloadWorker @AssistedInject constructor(
         }
         val uri = resolver.insert(collection, values) ?: throw YtDlpException(YtDlpFailure.UNKNOWN, "MediaStore insert failed")
         try {
-            resolver.openOutputStream(uri)!!.use { out -> file.inputStream().use { it.copyTo(out, 256 * 1024) } }
+            val out = resolver.openOutputStream(uri)
+                ?: throw java.io.IOException("Could not open MediaStore entry for writing")
+            out.use { stream -> file.inputStream().use { it.copyTo(stream, 256 * 1024) } }
             resolver.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
             return uri
         } catch (e: Exception) {

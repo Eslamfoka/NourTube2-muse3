@@ -22,8 +22,8 @@ android {
          */
         resourceConfigurations += listOf("en", "ar")
 
-        versionCode = (project.findProperty("ciVersionCode") as String?)?.toIntOrNull() ?: 94
-        versionName = "1.18.0"
+        versionCode = (project.findProperty("ciVersionCode") as String?)?.toIntOrNull() ?: 3001
+        versionName = "1.18.0-muse3"
     }
     buildFeatures { compose = true }
 
@@ -59,10 +59,13 @@ android {
     productFlavors {
         create("personal") {
             dimension = "audience"
-            resValue("string", "app_name", "NourTube")
-            resValue("bool", "auto_update_enabled", "true")
-            resValue("string", "update_config_url",
-                "https://raw.githubusercontent.com/Eslamfoka/nourtubeapk/main/update.json")
+            // Muse 3 variant: own name, and auto-update OFF. The original feeds point at
+            // APKs signed with the original key and a different package; leaving them on
+            // would nag this install to "update" into a build it can never install over
+            // itself. Muse 3 builds are handed over directly.
+            resValue("string", "app_name", "NourTube Muse 3")
+            resValue("bool", "auto_update_enabled", "false")
+            resValue("string", "update_config_url", "")
         }
         /**
          * NourTube Plus. Same hand-out shape as `shared` (own applicationId, own update config,
@@ -73,11 +76,10 @@ android {
             versionNameSuffix = "-plus"
             applicationIdSuffix = ".plus"
             resValue("string", "app_name", "NourTube Plus")
-            resValue("bool", "auto_update_enabled", "true")
+            resValue("bool", "auto_update_enabled", "false")
             // Its own config for the same reason `shared` needs one: update.json points at the
             // personal APK, a different package this build must never install over itself.
-            resValue("string", "update_config_url",
-                "https://raw.githubusercontent.com/Eslamfoka/nourtubeapk/main/update-plus.json")
+            resValue("string", "update_config_url", "")
         }
         create("shared") {
             dimension = "audience"
@@ -95,9 +97,8 @@ android {
             // Auto-update works here too now (R27): it just needs its OWN config, because
             // update.json points at the personal APK — a different package, which this build must
             // never install over itself. update-shared.json points at the Shared APK instead.
-            resValue("bool", "auto_update_enabled", "true")
-            resValue("string", "update_config_url",
-                "https://raw.githubusercontent.com/Eslamfoka/nourtubeapk/main/update-shared.json")
+            resValue("bool", "auto_update_enabled", "false")
+            resValue("string", "update_config_url", "")
         }
     }
     // Split the APK per ABI so each install carries only one architecture's native libraries
@@ -120,68 +121,47 @@ android {
             // other in the outputs folder — and so it's obvious which file is which when sharing one.
             val flavor = flavorName.replaceFirstChar { it.uppercase() }
             (this as com.android.build.gradle.internal.api.BaseVariantOutputImpl).outputFileName =
-                if (abi != null) "NourTubeV1-$flavor-$abi.apk" else "NourTubeV1-$flavor.apk"
+                if (abi != null) "NourTube-Muse3-$flavor-$abi.apk" else "NourTube-Muse3-$flavor.apk"
         }
     }
     // Self-signed release signing (personal-use app, sideloaded — not a store upload). The
     // keystore lives in-repo so any machine can rebuild an installable release; the passwords
     // protect nothing sensitive (the key only proves "same app" for upgrade installs).
     signingConfigs {
-        // NourTube2: ONE fixed key for every CI debug build, so a new APK upgrades the previous one
-        // in place. The keystore and its password live in GitHub Actions secrets, not in the repo.
-        val ciKeystore = System.getenv("NT2_KEYSTORE_FILE")
-        if (ciKeystore != null) {
-            create("nt2ci") {
-                storeFile = file(ciKeystore)
-                storePassword = System.getenv("NT2_KEYSTORE_PASS")
-                keyAlias = "nt2"
-                keyPassword = System.getenv("NT2_KEYSTORE_PASS")
-            }
-        }
-        create("release") {
-            storeFile = rootProject.file("keystore/nourtube-release.jks")
-            storePassword = "nourtube2026"
-            keyAlias = "nourtube"
-            keyPassword = "nourtube2026"
+        // Muse 3: one new signing key generated for this variant, committed at
+        // keystore/muse3.p12 so GitHub can build installable APKs with no secrets from
+        // the original repo. It only proves "same app" for upgrade installs of this
+        // variant; it is not the original app's key and cannot update the original app.
+        create("muse3") {
+            storeFile = rootProject.file("keystore/muse3.p12")
+            storePassword = "muse3-nourtube"
+            storeType = "PKCS12"
+            keyAlias = "muse3"
+            keyPassword = "muse3-nourtube"
         }
     }
     buildTypes {
         // Debug builds install NEXT TO the real app as "NourTube Dev" (own package, own data), so a
         // test build never needs the owner's signed NourTube uninstalled. Releases are unaffected.
         debug {
-            applicationIdSuffix = ".nourtube2"
-            resValue("string", "app_name", "NourTube2")
-            // NourTube2 updates itself from its OWN public feed (never the original app's).
-            resValue("bool", "auto_update_enabled", "true")
-            resValue("string", "update_config_url",
-                "https://raw.githubusercontent.com/Eslamfoka/NourTube2-apk/main/update.json")
-            signingConfigs.findByName("nt2ci")?.let { signingConfig = it }
+            // Muse 3: own package so it installs beside every other variant.
+            applicationIdSuffix = ".muse3"
+            resValue("string", "app_name", "NourTube Muse 3")
+            resValue("bool", "auto_update_enabled", "false")
+            resValue("string", "update_config_url", "")
+            signingConfig = signingConfigs.getByName("muse3")
         }
         release {
-            // NourTube2 identity, same as debug: a release build must install OVER the feed's
-            // debug builds (same package + same CI key) and keep updating from NourTube2's own
-            // feed - never the original app's package or feed. The first R8 smoke test caught
-            // the miss: the release APK installed as com.nourtube.app and could not be launched
-            // as NourTube2 at all.
-            applicationIdSuffix = ".nourtube2"
-            resValue("string", "app_name", "NourTube2")
-            resValue("bool", "auto_update_enabled", "true")
-            resValue("string", "update_config_url",
-                "https://raw.githubusercontent.com/Eslamfoka/NourTube2-apk/main/update.json")
-            // R8 + resource shrinking: the debug APKs the user was installing were ~91 MB and
-            // felt slow — most of that is unminified debug dex + uncompressed native libs.
+            // Muse 3 identity, same as debug: same package and same Muse 3 key, so a
+            // release build upgrades the debug build in place.
+            applicationIdSuffix = ".muse3"
+            resValue("string", "app_name", "NourTube Muse 3")
+            resValue("bool", "auto_update_enabled", "false")
+            resValue("string", "update_config_url", "")
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-            // Owner-approved R8 trial (2026-12-03): CI release builds must keep the FIXED CI key
-            // (nt2ci) — the in-repo release key is a different signature, and his phone would
-            // refuse the upgrade install over a CI-keyed build. The in-repo key is the local
-            // fallback only.
-            // NO fallback (2026-12-14): the in-repo key's password is committed above, and it is a
-            // different signature from the CI key the installed NourTube2 carries, so an APK signed
-            // with it can never update the owner's phone. Without the CI key the release builds
-            // UNSIGNED — it cannot be installed by mistake, and a wrong key can never ship.
-            signingConfig = signingConfigs.findByName("nt2ci")
+            signingConfig = signingConfigs.getByName("muse3")
         }
     }
     packaging {

@@ -30,7 +30,13 @@ class WorkManagerDownloadManager @Inject constructor(
         // best quality (or MP3 for audio), with pause/resume and the Download Manager's controls.
         // Pasted/shared videos ("ext_" ids) and a specific chosen stream URL keep the original path,
         // which resolves them through StreamResolver.
-        if (streamUrl == null && !videoId.startsWith(EXTERNAL_ID_PREFIX)) {
+        // Muse 3: a chosen quality can be an "ntmerge://" pair (separate video+audio files,
+        // used for multi-language videos so the original track plays). The direct worker
+        // cannot open that scheme — it failed and WorkManager retried it forever. Route it
+        // to the yt-dlp engine, which downloads and merges the same pairing properly.
+        if ((streamUrl == null || streamUrl.startsWith("ntmerge://")) &&
+            !videoId.startsWith(EXTERNAL_ID_PREFIX)
+        ) {
             return links.enqueueDirect(
                 url = "https://www.youtube.com/watch?v=$videoId",
                 title = videoTitle,

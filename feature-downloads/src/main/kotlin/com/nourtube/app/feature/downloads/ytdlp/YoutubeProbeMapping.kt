@@ -27,6 +27,7 @@ private fun YoutubeTrack.toFormat() = YtDlpFormat(
     ext = if (height != null) "mp4" else "m4a",
     hasVideo = height != null,
     hasAudio = hasAudio,
+    formatNote = if (isOriginalAudio) "original" else null,
     height = height,
     fps = fps?.toDouble(),
     sizeBytes = sizeBytes,
