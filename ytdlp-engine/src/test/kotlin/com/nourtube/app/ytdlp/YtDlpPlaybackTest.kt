@@ -86,6 +86,20 @@ class YtDlpPlaybackTest {
     }
 
     @Test
+    fun `dash-segment and header-bound formats never reach the player`() {
+        val json = """
+            {"title":"Clip","language":"en","formats":[
+              {"url":"https://example.com/dash720","ext":"mp4","vcodec":"avc1","acodec":"none","height":720,"protocol":"http_dash_segments"},
+              {"url":"https://example.com/hdr720","ext":"mp4","vcodec":"avc1","acodec":"none","height":720,"protocol":"https","http_headers":{"X-Custom-Auth":"secret"}},
+              {"url":"https://example.com/v360","ext":"mp4","vcodec":"avc1","acodec":"none","height":360,"protocol":"https"},
+              {"url":"https://example.com/a","ext":"m4a","vcodec":"none","acodec":"mp4a","abr":128,"language":"en","protocol":"https"}
+            ]}
+        """.trimIndent()
+        val info = parseYtDlpPlaybackInfo(json)
+        assertEquals(listOf("https://example.com/v360"), info.variants.map { it.videoUrl })
+    }
+
+    @Test
     fun `youtube urls are recognised for client rotation and others are not`() {
         assertTrue(isYoutubeUrl("https://www.youtube.com/watch?v=abc"))
         assertTrue(isYoutubeUrl("https://youtu.be/abc"))

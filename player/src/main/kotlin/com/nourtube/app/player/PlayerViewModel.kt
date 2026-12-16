@@ -1,11 +1,13 @@
 package com.nourtube.app.player
 
 import android.os.Build
+import android.util.Log
 import android.view.SurfaceView
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.nourtube.app.core.common.AppResult
+import com.nourtube.app.core.common.NetworkFailureKind
 import com.nourtube.app.core.common.NoVpnState
 import com.nourtube.app.core.common.VpnState
 import com.nourtube.app.core.common.networkFailureHeadline
@@ -32,6 +34,9 @@ import javax.inject.Inject
 import com.nourtube.app.player.R
 
 private const val NAV_ARG_VIDEO_ID = "videoId"
+
+/** Buffering longer than this is a stall, not a slow start — recover instead of spinning. */
+private const val BUFFERING_STALL_MS = 15_000L
 
 /** Converts the sleep timer's minute-granularity selection ([SleepTimerOption.minutes]) to the milliseconds [selectSleepTimer]'s `delay` needs. */
 private const val MILLIS_PER_MINUTE = 60_000L
@@ -194,6 +199,7 @@ class PlayerViewModel @Inject constructor(
     init {
         viewModelScope.launch { connectThenLoad() }
         watchForPlaybackFailures()
+        watchForBufferingStall()
     }
 
     /**
@@ -203,6 +209,11 @@ class PlayerViewModel @Inject constructor(
      * The second failure is a real answer, and the user is shown it.
      */
     private var reresolvedAfterFailure = false
+
+    /** Muse 3 recovery stages: primary -> forced yt-dlp fallback -> single-file variant. */
+    private var triedFallbackPath = false
+    private var triedSingleFileVariant = false
+    private var bufferingWatchdog: Job? = null
 
     /**
      * Surfaces failures from the playback stage — the ones that happen *after* extraction already
@@ -217,12 +228,8 @@ class PlayerViewModel @Inject constructor(
     private fun watchForPlaybackFailures() {
         viewModelScope.launch {
             playerConnection.playbackFailureSignal().collect { kind ->
-                if (isWorthReresolving(kind) && !reresolvedAfterFailure) {
-                    reresolvedAfterFailure = true
-                    _uiState.value = PlayerUiState.Loading
-                    // forceRefresh: without it the re-resolve is served the SAME cached links the
-                    // CDN just refused, and the recovery silently does nothing.
-                    connectThenLoad(forceRefresh = true)
+                if (isWorthReresolving(kind) && recoverPlayback(kind)) {
+                    // Recovery launched; the error screen is shown only if it also fails.
                 } else {
                     _uiState.value = PlayerUiState.Error(
                         networkFailureMessage(kind, vpnState.isActive()),
@@ -233,6 +240,110 @@ class PlayerViewModel @Inject constructor(
                 }
             }
         }
+    }
+
+    /**
+     * Muse 3 (team review): playback-stage recovery. Extraction succeeding does not mean the
+     * issued googlevideo URL will be served — it can be refused or throttled at play time,
+     * and the old recovery re-ran the same primary path, issuing the same kind of link, so
+     * the yt-dlp fallback never intervened. Now: first failure/stall forces the yt-dlp
+     * fallback once; if that stalls too (merged tracks), switch once to a single-file
+     * variant when one is available. Returns false when no stage is left.
+     */
+    private fun recoverPlayback(kind: NetworkFailureKind): Boolean {
+        if (!triedFallbackPath) {
+            triedFallbackPath = true
+            reresolvedAfterFailure = true
+            runCatching { Log.w("NourTubePlayback", "recovering via yt-dlp fallback after $kind videoId=$videoId") }
+            _uiState.value = PlayerUiState.Loading
+            viewModelScope.launch {
+                when (val result = streamResolver.resolveOptionsViaFallback(videoId)) {
+                    is AppResult.Success -> applyOptions(result.value)
+                    is AppResult.Failure -> {
+                        // Backup path has nothing: one fresh primary attempt is still better
+                        // than an immediate error screen.
+                        runCatching { Log.w("NourTubePlayback", "yt-dlp fallback failed, retrying primary videoId=$videoId") }
+                        connectThenLoad(forceRefresh = true)
+                    }
+                }
+            }
+            return true
+        }
+        if (!triedSingleFileVariant) {
+            val state = _controlsUiState.value
+            val index = state.variants.indexOfFirst {
+                !it.url.startsWith("ntmerge://") && it.url != currentStreamUrl
+            }
+            if (index >= 0) {
+                triedSingleFileVariant = true
+                runCatching { Log.w("NourTubePlayback", "recovering via single-file variant after $kind videoId=$videoId") }
+                selectVariant(index)
+                return true
+            }
+        }
+        return false
+    }
+
+    /**
+     * Muse 3: a throttled/refused stream may sit in BUFFERING forever without ever raising
+     * onPlayerError (the owner's "video keeps spinning" report). If buffering lasts beyond
+     * [BUFFERING_STALL_MS] while this video is loaded, run the same recovery as a failure.
+     */
+    private fun watchForBufferingStall() {
+        viewModelScope.launch {
+            playerConnection.isBuffering.collect { buffering ->
+                bufferingWatchdog?.cancel()
+                if (!buffering) return@collect
+                bufferingWatchdog = viewModelScope.launch {
+                    delay(BUFFERING_STALL_MS)
+                    if (playerConnection.isBuffering.value &&
+                        playerConnection.currentMediaId() == videoId &&
+                        _uiState.value !is PlayerUiState.Error
+                    ) {
+                        runCatching { Log.w("NourTubePlayback", "buffering stall >${BUFFERING_STALL_MS}ms videoId=$videoId") }
+                        if (!recoverPlayback(NetworkFailureKind.TIMED_OUT)) {
+                            _uiState.value = PlayerUiState.Error(
+                                networkFailureMessage(NetworkFailureKind.TIMED_OUT, vpnState.isActive()),
+                                networkFailureHeadline(NetworkFailureKind.TIMED_OUT),
+                                failureKind = NetworkFailureKind.TIMED_OUT,
+                                vpnActive = vpnState.isActive(),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /** Plays resolved [options] and publishes them to the controls — shared by open + recovery. */
+    private suspend fun applyOptions(options: com.nourtube.app.core.model.StreamOptions) {
+        val defaultVariant = options.variants[options.defaultVariantIndex]
+        currentStreamUrl = defaultVariant.url
+        currentTitle = options.title.ifBlank { videoId }
+        currentChannelName = options.channelName
+        _controlsUiState.value = PlayerControlsUiState(
+            variants = options.variants,
+            selectedVariantIndex = options.defaultVariantIndex,
+            subtitles = options.subtitles,
+            selectedSubtitleTrack = null,
+            speed = 1f,
+        )
+        val resumeMs = resumePositions.positionFor(videoId)
+        playerConnection.playStream(
+            defaultVariant.url,
+            videoId,
+            options.title.ifBlank { videoId },
+            options.channelName,
+            options.subtitles,
+            startPositionMs = resumeMs,
+        )
+        if (resumeMs > 0) _resumedFromMs.value = resumeMs
+        playerConnection.setVolume(1f)
+        playerConnection.setVideoTrackDisabled(options.isAudioFile)
+        _isMusicPlayerMode.value = options.isAudioFile
+        AutoMusicMode.active = options.isAudioFile
+        playerConnection.setPlaybackSpeed(1f)
+        _uiState.value = PlayerUiState.Ready
     }
 
     /**
@@ -251,6 +362,8 @@ class PlayerViewModel @Inject constructor(
         // An explicit user retry is a fresh start: allow the automatic one-shot re-resolve again,
         // since the user may well have changed VPN server between the failure and this tap.
         reresolvedAfterFailure = false
+        triedFallbackPath = false
+        triedSingleFileVariant = false
         viewModelScope.launch { connectThenLoad() }
     }
 

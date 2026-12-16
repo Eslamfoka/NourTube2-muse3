@@ -16,12 +16,22 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.IOException
 import javax.inject.Inject
 import javax.inject.Singleton
 
 /** How long a yt-dlp fallback answer stays reusable. Stream URLs are signed per exit address. */
 private const val FALLBACK_TTL_MS = 600_000L
 private const val MAX_FALLBACK_CACHED = 24
+
+/**
+ * Hard ceiling on one fallback fetch, however the engine behaves underneath. The engine bounds
+ * each yt-dlp run and the client rotation, but first-run unpacking / self-update sit outside
+ * those bounds; without this ceiling a stuck fallback left the player on its spinner forever
+ * (owner report). On expiry the caller gets a failure it can show, not an endless wait.
+ */
+private const val FALLBACK_TIMEOUT_MS = 75_000L
 
 /**
  * Whether a primary-extraction failure is worth a yt-dlp fallback attempt.
@@ -37,6 +47,13 @@ internal fun shouldTryYtDlpFallback(kind: NetworkFailureKind): Boolean = when (k
     NetworkFailureKind.VPN_IP_REJECTED,
     NetworkFailureKind.RATE_LIMITED,
     NetworkFailureKind.EXTRACTION_FAILED,
+    // Muse 3 fix (owner report: video stuck on the loading spinner): a primary fetch that
+    // hangs ends as TIMED_OUT / CONNECTION_LOST, and those kinds were missing here — so the
+    // fallback this build exists for never ran on exactly the failure it was meant to cover.
+    // A stall is about how the primary client was answered, not about the video, so asking
+    // through yt-dlp is just as worthwhile as after an explicit refusal.
+    NetworkFailureKind.TIMED_OUT,
+    NetworkFailureKind.CONNECTION_LOST,
     -> true
     else -> false
 }
@@ -93,7 +110,10 @@ class YtDlpPlaybackFallback @Inject constructor(
             }
             fresh?.let { return Result.success(it) }
             val running = job ?: continue
-            val fetched = running.await()
+            val fetched = withTimeoutOrNull(FALLBACK_TIMEOUT_MS) { running.await() }
+                ?: return Result.failure(
+                    IOException("yt-dlp fallback timed out after ${FALLBACK_TIMEOUT_MS / 1000}s"),
+                )
             val stale = fetched.result.isSuccess &&
                 System.currentTimeMillis() - fetched.fetchedAtMs >= FALLBACK_TTL_MS
             mutex.withLock {
@@ -135,6 +155,13 @@ internal fun YtDlpPlaybackInfo.toStreamOptions(): StreamOptions {
             qualityLabel = variant.qualityLabel,
             heightPx = variant.heightPx,
         )
+    }.toMutableList()
+    // Muse 3 (team review): merged video+audio is preferred, but if one track is refused the
+    // player stalls with no way down. Keep the single-file (muxed) URL as a last variant so
+    // playback recovery can switch to it. Withheld on multi-language videos (muxedUrl null)
+    // because that file may carry a dub.
+    muxedUrl?.takeIf { url -> mapped.none { it.url == url } }?.let { url ->
+        mapped += StreamVariant(url = url, qualityLabel = "Auto (single file)", heightPx = null)
     }
     return StreamOptions(
         variants = mapped,

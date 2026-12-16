@@ -1,5 +1,6 @@
 package com.nourtube.app.extractor.impl
 
+import android.util.Log
 import com.nourtube.app.core.common.AppError
 import com.nourtube.app.core.common.AppResult
 import com.nourtube.app.core.common.VpnState
@@ -9,10 +10,12 @@ import com.nourtube.app.core.model.StreamVariant
 import com.nourtube.app.extractor.api.StreamResolver
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.schabi.newpipe.extractor.ServiceList
 import org.schabi.newpipe.extractor.exceptions.ExtractionException
 import org.schabi.newpipe.extractor.stream.StreamInfo
 import java.io.IOException
+import java.net.SocketTimeoutException
 import javax.inject.Inject
 
 /**
@@ -24,6 +27,9 @@ import javax.inject.Inject
  * which told the owner nothing and, worse, looked identical to a genuine breakage. Combining those
  * tracks is the DASH merging feature that is deliberately out of scope (see the class docs).
  */
+/** Ceiling on the primary (NewPipe) fetch before the yt-dlp fallback takes over. */
+private const val PRIMARY_FETCH_TIMEOUT_MS = 20_000L
+
 private const val NO_MUXED_STREAM_MESSAGE =
     "YouTube is only offering this one as separate video and audio, which this player can't " +
         "combine yet. Live broadcasts are usually like this."
@@ -102,7 +108,7 @@ class NewPipeStreamResolver @Inject constructor(
             // A genuinely unavailable video keeps its honest failure without the long wait.
             val kind = fetched.exceptionOrNull()?.let { classifyExtractionFailure(it) }
             if (kind != null && !shouldTryYtDlpFallback(kind)) return@withContext primary
-            fallbackStream(videoId, audioOnly) ?: primary
+            fallbackStream(videoId, audioOnly) ?: bothFailed(primary, kind)
         }
     }
 
@@ -175,15 +181,22 @@ class NewPipeStreamResolver @Inject constructor(
                 onSuccess = { streamInfo -> optionsFromInfo(streamInfo) },
                 onFailure = { failureResult(it) },
             )
-            if (primary is AppResult.Success) return@withContext primary
+            if (primary is AppResult.Success) {
+                runCatching { Log.i("NourTubeExtract", "playback path=primary videoId=$videoId") }
+                return@withContext primary
+            }
             // Muse 3: fall back to yt-dlp when the primary client was refused (VPN exit
             // address / rate limit / unreadable answer) or offered nothing playable. A
             // genuinely unavailable video keeps its honest failure without the long wait.
             val kind = fetched.exceptionOrNull()?.let { classifyExtractionFailure(it) }
             if (kind != null && !shouldTryYtDlpFallback(kind)) return@withContext primary
             val info = ytDlpFallback.info(videoId, forceRefresh).getOrNull()
-                ?: return@withContext primary
-            if (info.variants.isEmpty()) primary else AppResult.Success(info.toStreamOptions())
+                ?: return@withContext bothFailed(primary, kind)
+            if (info.variants.isEmpty()) bothFailed(primary, kind)
+            else {
+                runCatching { Log.i("NourTubeExtract", "playback path=yt-dlp-fallback videoId=$videoId kind=$kind") }
+                AppResult.Success(info.toStreamOptions())
+            }
         }
     }
 
@@ -244,6 +257,27 @@ class NewPipeStreamResolver @Inject constructor(
     }
 
     /**
+     * Backup path only — see [StreamResolver.resolveOptionsViaFallback]. Always a fresh
+     * yt-dlp fetch: the cached fallback answer may be the very links that just stalled.
+     */
+    override suspend fun resolveOptionsViaFallback(videoId: String): AppResult<StreamOptions> =
+        withContext(Dispatchers.IO) {
+            val info = ytDlpFallback.info(videoId, forceRefresh = true).getOrNull()
+            if (info == null || info.variants.isEmpty()) {
+                runCatching { Log.w("NourTubeExtract", "playback path=yt-dlp-fallback FAILED videoId=$videoId") }
+                AppResult.Failure(
+                    AppError(
+                        "The backup path couldn't get this video either. Check the " +
+                            "connection (or try another VPN server / turn VPN off) and tap to try again.",
+                    ),
+                )
+            } else {
+                runCatching { Log.i("NourTubeExtract", "playback path=yt-dlp-fallback(forced) videoId=$videoId") }
+                AppResult.Success(info.toStreamOptions())
+            }
+        }
+
+    /**
      * The shared fetch for both [resolveStream] and [resolveOptions], now delegated to
      * [StreamInfoCache] rather than calling `StreamInfo.getInfo()` here.
      *
@@ -254,7 +288,42 @@ class NewPipeStreamResolver @Inject constructor(
      * retrying and what's a definitive no from YouTube.
      */
     private suspend fun fetchStreamInfo(videoId: String): Result<StreamInfo> =
-        streamInfoCache.get(videoId)
+        // Muse 3 fix (owner report: video stuck on the loading spinner, fallback never ran):
+        // the primary fetch had NO overall ceiling — three attempts, each made of several
+        // HTTP calls with a 90s per-call timeout, could hold the spinner for many minutes,
+        // and the yt-dlp fallback only starts after an explicit failure. A hang therefore
+        // never reached it. Bound the wait here; on expiry report TIMED_OUT so the caller
+        // hands over to the fallback. The abandoned fetch keeps running inside the cache
+        // (its scope is independent) and may still populate it for a later open.
+        withTimeoutOrNull(PRIMARY_FETCH_TIMEOUT_MS) { streamInfoCache.get(videoId) }
+            ?: Result.failure(
+                SocketTimeoutException(
+                    "Primary extraction did not answer within ${PRIMARY_FETCH_TIMEOUT_MS / 1000}s",
+                ),
+            )
+
+    /**
+     * Both paths failed: say so plainly instead of showing only the primary refusal, which
+     * read as if nothing else had been tried. The classification kind is kept so the screen
+     * still shows its localized wording for the underlying cause.
+     */
+    private fun bothFailed(
+        primary: AppResult<*>,
+        kind: com.nourtube.app.core.common.NetworkFailureKind?,
+    ): AppResult.Failure {
+        val failure = primary as? AppResult.Failure
+            ?: return AppResult.Failure(AppError("This video couldn't be loaded."))
+        return if (kind == null) failure else AppResult.Failure(
+            AppError(
+                "YouTube didn't answer through the normal path, and the backup path " +
+                    "couldn't get this video either. Check the connection (or try another " +
+                    "VPN server / turn VPN off) and tap to try again.",
+                failure.error.cause,
+                failure.error.headline,
+                kind,
+            ),
+        )
+    }
 }
 
 /**

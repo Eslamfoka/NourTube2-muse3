@@ -98,11 +98,21 @@ class YoutubeDlAndroidEngine @Inject constructor(
             _updating.value = true
             var updateSucceeded = false
             try {
-                withContext(Dispatchers.IO) {
-                    updateSucceeded = runCatching {
-                        YoutubeDL.getInstance().updateYoutubeDL(context, YoutubeDL.UpdateChannel.STABLE)
-                    }.isSuccess
+                // Muse 3 fix: the self-update is a blocking call with no timeout of its own;
+                // on a dripping connection it held the first fallback (and the spinner)
+                // indefinitely. Run it on its own thread and stop waiting after the ceiling —
+                // the thread may finish in the background, the caller proceeds with the
+                // current yt-dlp version either way.
+                val done = CompletableDeferred<Boolean>()
+                thread(name = "yt-dlp-update", isDaemon = true) {
+                    done.complete(
+                        runCatching {
+                            YoutubeDL.getInstance()
+                                .updateYoutubeDL(context, YoutubeDL.UpdateChannel.STABLE)
+                        }.isSuccess,
+                    )
                 }
+                updateSucceeded = withTimeoutOrNull(UPDATE_TIMEOUT_MS) { done.await() } ?: false
             } finally {
                 _updating.value = false
             }
@@ -148,9 +158,14 @@ class YoutubeDlAndroidEngine @Inject constructor(
     override suspend fun playbackInfo(url: String): YtDlpPlaybackInfo {
         ensureReady()
         ensureFresh()
-        return withClientRotation(url) { client ->
+        // Muse 3 fix: the rotation had no overall ceiling — the default client plus up to
+        // eight more, each allowed 90s, could hold the player's spinner for ~13 minutes.
+        // Playback gets a shorter per-run timeout and a total deadline; a person is waiting.
+        return withClientRotation(url, deadlineMs = PLAYBACK_DEADLINE_MS, clients = YOUTUBE_PLAYBACK_CLIENTS) { client ->
             withContext(Dispatchers.IO) {
-                parseYtDlpPlaybackInfo(dumpSingleJson(url, client, userAgent = null))
+                parseYtDlpPlaybackInfo(
+                    dumpSingleJson(url, client, userAgent = null, timeoutMs = PLAYBACK_RUN_TIMEOUT_MS),
+                )
             }
         }
     }
@@ -160,7 +175,12 @@ class YoutubeDlAndroidEngine @Inject constructor(
      * call could neither be cancelled (leaving a Python process running after the user backed
      * out) nor bounded (a dripping VPN connection held it open indefinitely).
      */
-    private suspend fun dumpSingleJson(url: String, playerClient: String?, userAgent: String?): String {
+    private suspend fun dumpSingleJson(
+        url: String,
+        playerClient: String?,
+        userAgent: String?,
+        timeoutMs: Long = ANALYZE_TIMEOUT_MS,
+    ): String {
         val request = YoutubeDLRequest(url).apply {
             addOption("--dump-single-json")
             addOption("--no-playlist")
@@ -170,7 +190,7 @@ class YoutubeDlAndroidEngine @Inject constructor(
             userAgent?.let { addOption("--user-agent", it) }
         }
         val processId = "analyze-${UUID.randomUUID()}"
-        val output = withTimeoutOrNull(ANALYZE_TIMEOUT_MS) {
+        val output = withTimeoutOrNull(timeoutMs) {
             runKillable(processId) {
                 runCatchingYtDlp { YoutubeDL.getInstance().execute(request, processId) { _, _, _ -> }.out }
             }
@@ -186,14 +206,23 @@ class YoutubeDlAndroidEngine @Inject constructor(
      * changes them, and the user should not wait through eight attempts for the same answer.
      * Non-YouTube links never rotate: player clients are a YouTube-only concept.
      */
-    private suspend fun <T> withClientRotation(url: String, block: suspend (String?) -> T): T {
+    private suspend fun <T> withClientRotation(
+        url: String,
+        deadlineMs: Long? = null,
+        clients: List<String> = YOUTUBE_PLAYER_CLIENTS,
+        block: suspend (String?) -> T,
+    ): T {
         try {
             return block(null)
         } catch (e: YtDlpException) {
             if (!isYoutubeUrl(url) || !e.failure.isClientRefusal()) throw e
             var lastError: YtDlpException = e
             ensureFresh(force = true)
-            for (client in YOUTUBE_PLAYER_CLIENTS) {
+            val deadlineAt = deadlineMs?.let { System.currentTimeMillis() + it }
+            for (client in clients) {
+                // Stop starting new client attempts past the deadline: the caller (player
+                // spinner) needs an answer, even a failure, in bounded time.
+                if (deadlineAt != null && System.currentTimeMillis() >= deadlineAt) break
                 try {
                     return block(client)
                 } catch (next: YtDlpException) {
@@ -363,6 +392,9 @@ class YoutubeDlAndroidEngine @Inject constructor(
         const val OUTPUT_BASENAME = "media"
         const val INFO_JSON_MAX_AGE_MS = 6 * 60 * 60 * 1000L
         const val ANALYZE_TIMEOUT_MS = 90_000L
+        const val PLAYBACK_RUN_TIMEOUT_MS = 20_000L
+        const val PLAYBACK_DEADLINE_MS = 45_000L
+        const val UPDATE_TIMEOUT_MS = 20_000L
     }
 }
 

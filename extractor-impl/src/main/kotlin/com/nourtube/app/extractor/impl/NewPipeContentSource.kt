@@ -13,6 +13,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.schabi.newpipe.extractor.ServiceList
 import org.schabi.newpipe.extractor.StreamingService
 import org.schabi.newpipe.extractor.channel.ChannelInfo
@@ -28,6 +29,7 @@ import org.schabi.newpipe.extractor.services.youtube.linkHandler.YoutubeTrending
 import org.schabi.newpipe.extractor.stream.StreamInfo
 import org.schabi.newpipe.extractor.stream.StreamInfoItem
 import java.io.IOException
+import java.net.SocketTimeoutException
 import javax.inject.Inject
 
 /**
@@ -221,7 +223,12 @@ class NewPipeContentSource @Inject constructor(
      */
     override suspend fun fetchVideoDetails(videoId: String): AppResult<VideoDetails> =
         withContext(Dispatchers.IO) {
-            val streamInfo = streamInfoCache.get(videoId)
+            // Same 30s ceiling as the resolver: a hanging primary fetch must reach the
+            // yt-dlp fallback (TIMED_OUT is a fallback kind), not spin here forever.
+            val streamInfo = (withTimeoutOrNull(30_000L) { streamInfoCache.get(videoId) }
+                ?: Result.failure<StreamInfo>(
+                    SocketTimeoutException("Primary extraction did not answer within 30s"),
+                ))
                 .getOrElse { error ->
                     // Muse 3: when the primary client was refused (VPN exit address and
                     // friends), the player now plays through the yt-dlp fallback — the info

@@ -77,6 +77,12 @@ data class YtDlpPlaybackInfo(
  * moves to the next client, so a client that stops working degrades to a longer wait, not to
  * a broken feature.
  */
+/**
+ * Playback tries only the strongest clients: a person is staring at a spinner, and each extra
+ * client is another bounded wait. Downloads/analysis keep the full list below.
+ */
+val YOUTUBE_PLAYBACK_CLIENTS: List<String> = listOf("tv_embedded", "tv", "ios", "android_vr")
+
 val YOUTUBE_PLAYER_CLIENTS: List<String> = listOf(
     "tv_embedded",
     "tv",
@@ -109,6 +115,7 @@ private data class PlaybackFormat(
     val language: String?,
     val formatNote: String?,
     val protocol: String?,
+    val needsCustomHeaders: Boolean = false,
 )
 
 /**
@@ -122,12 +129,19 @@ fun parseYtDlpPlaybackInfo(json: String): YtDlpPlaybackInfo {
 
     val formats = (root["formats"] as? JsonArray)
         ?.mapNotNull { (it as? JsonObject)?.toPlaybackFormat() }
+        // Muse 3 (team review): only progressive https formats the player can actually
+        // fetch. DASH-segment / m3u8-native entries and formats bound to custom request
+        // headers used to reach the player and stall in buffering with no clear error.
+        // Live HLS is the one exception, handled by liveVariants via protocol.
+        ?.filter { it.isProgressive() || it.isHls() }
         .orEmpty()
         .ifEmpty { listOfNotNull(root.toPlaybackFormat()) }
 
     val originalLanguage = root.str("language")?.takeIf { it.isNotBlank() }
-    val audioOnly = formats.filter { it.hasAudio && !it.hasVideo }
-    val videoOnly = formats.filter { it.hasVideo && !it.hasAudio }
+    // Separate tracks must be progressive files; an HLS audio/video track paired into a
+    // merged source stalls. HLS only plays as the live manifest (muxed pool below).
+    val audioOnly = formats.filter { it.isProgressive() && it.hasAudio && !it.hasVideo }
+    val videoOnly = formats.filter { it.isProgressive() && it.hasVideo && !it.hasAudio }
     val muxed = formats.filter { it.hasVideo && it.hasAudio }
     val bestAudio = bestOriginalAudio(audioOnly, originalLanguage)
     val alternateTracks = hasAlternateAudio(audioOnly, originalLanguage)
@@ -298,6 +312,16 @@ private fun parseSubtitles(root: JsonObject): List<YtDlpPlaybackSubtitle> {
     }.sortedBy { it.languageName.lowercase() }
 }
 
+/** Direct https file the player's HTTP stack can fetch as-is. */
+private fun PlaybackFormat.isProgressive(): Boolean =
+    url.startsWith("https://") &&
+        (protocol == null || protocol.equals("https", true) || protocol.equals("http", true)) &&
+        !needsCustomHeaders
+
+private fun PlaybackFormat.isHls(): Boolean =
+    protocol?.contains("m3u8", ignoreCase = true) == true ||
+        ext.equals("m3u8", ignoreCase = true)
+
 private fun JsonObject.toPlaybackFormat(): PlaybackFormat? {
     val url = str("url")?.takeIf { it.startsWith("http://") || it.startsWith("https://") }
         ?: return null
@@ -328,6 +352,12 @@ private fun JsonObject.toPlaybackFormat(): PlaybackFormat? {
         language = str("language")?.takeIf { it.isNotBlank() },
         formatNote = note,
         protocol = str("protocol"),
+        // Headers beyond the ones the player's HTTP stack sends itself mean this URL only
+        // works for yt-dlp's own requests; handing it to the player stalls playback.
+        needsCustomHeaders = (this["http_headers"] as? JsonObject)?.keys
+            ?.map { it.lowercase() }
+            ?.any { it !in setOf("user-agent", "accept", "accept-language", "accept-encoding") }
+            ?: false,
     )
 }
 

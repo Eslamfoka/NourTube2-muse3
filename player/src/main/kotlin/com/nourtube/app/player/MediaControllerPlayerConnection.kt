@@ -80,6 +80,8 @@ class MediaControllerPlayerConnection @Inject constructor(
     override fun playbackEndedSignal(): Flow<Unit> = _playbackEnded.asSharedFlow()
 
     private val _playbackFailure = MutableSharedFlow<NetworkFailureKind>(extraBufferCapacity = 1)
+    private val _isBuffering = MutableStateFlow(false)
+    override val isBuffering: StateFlow<Boolean> = _isBuffering.asStateFlow()
     override fun playbackFailureSignal(): Flow<NetworkFailureKind> = _playbackFailure.asSharedFlow()
 
     @Volatile
@@ -123,6 +125,7 @@ class MediaControllerPlayerConnection @Inject constructor(
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
+                _isBuffering.value = playbackState == Player.STATE_BUFFERING
                 refreshNowPlaying()
                 // Fire the app-level auto-advance signal once per transition INTO ended.
                 if (playbackState == Player.STATE_ENDED) {
