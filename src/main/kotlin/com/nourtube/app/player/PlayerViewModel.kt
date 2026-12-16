@@ -29,6 +29,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import javax.inject.Inject
 import com.nourtube.app.player.R
@@ -213,6 +215,12 @@ class PlayerViewModel @Inject constructor(
     /** Muse 3 recovery stages: primary -> forced yt-dlp fallback -> single-file variant. */
     private var triedFallbackPath = false
     private var triedSingleFileVariant = false
+
+    /**
+     * Manager fix (Muse 1): serializes recovery. The failure collector and the buffering
+     * watchdog can both ask for recovery; without this they could run stages concurrently.
+     */
+    private val recoveryMutex = Mutex()
     private var bufferingWatchdog: Job? = null
 
     /**
@@ -230,7 +238,7 @@ class PlayerViewModel @Inject constructor(
             playerConnection.playbackFailureSignal().collect { failure ->
                 val kind = failure.kind
                 if (isWorthFallbackRecovery(kind) && recoverPlayback(kind)) {
-                    // Recovery launched; the error screen is shown only if it also fails.
+                    // Recovery ran inline; the error screen is shown only if it also fails.
                 } else {
                     // Final failure: show the raw error code with the message (solution 4).
                     _uiState.value = PlayerUiState.Error(
@@ -253,24 +261,27 @@ class PlayerViewModel @Inject constructor(
      * fallback once; if that stalls too (merged tracks), switch once to a single-file
      * variant when one is available. Returns false when no stage is left.
      */
-    private fun recoverPlayback(kind: NetworkFailureKind): Boolean {
+    private suspend fun recoverPlayback(kind: NetworkFailureKind): Boolean = recoveryMutex.withLock {
+        // Manager fix (Muse 1): recovery runs INLINE in the caller instead of in a launched
+        // child coroutine. The launched version raced the failure collector: a recovery
+        // launched for the first failure completed after the second failure had already
+        // produced the Error state, overwrote it with Ready and replayed -- breaking the
+        // one-shot bound (PlayerViewModelTest: second rejected URL / retry re-arms).
         if (!triedFallbackPath) {
             triedFallbackPath = true
             reresolvedAfterFailure = true
             runCatching { Log.w("NourTubePlayback", "recovering via yt-dlp fallback after $kind videoId=$videoId") }
             _uiState.value = PlayerUiState.Loading
-            viewModelScope.launch {
-                when (val result = streamResolver.resolveOptionsViaFallback(videoId)) {
-                    is AppResult.Success -> applyOptions(result.value)
-                    is AppResult.Failure -> {
-                        // Backup path has nothing: one fresh primary attempt is still better
-                        // than an immediate error screen.
-                        runCatching { Log.w("NourTubePlayback", "yt-dlp fallback failed, retrying primary videoId=$videoId") }
-                        connectThenLoad(forceRefresh = true)
-                    }
+            when (val result = streamResolver.resolveOptionsViaFallback(videoId)) {
+                is AppResult.Success -> applyOptions(result.value)
+                is AppResult.Failure -> {
+                    // Backup path has nothing: one fresh primary attempt is still better
+                    // than an immediate error screen.
+                    runCatching { Log.w("NourTubePlayback", "yt-dlp fallback failed, retrying primary videoId=$videoId") }
+                    connectThenLoad(forceRefresh = true)
                 }
             }
-            return true
+            return@withLock true
         }
         // Only meaningful when the failing stream is merged separate tracks: if what failed is
         // already a single file, switching quality is not a recovery stage, it is a loop.
@@ -283,10 +294,10 @@ class PlayerViewModel @Inject constructor(
                 triedSingleFileVariant = true
                 runCatching { Log.w("NourTubePlayback", "recovering via single-file variant after $kind videoId=$videoId") }
                 selectVariant(index)
-                return true
+                return@withLock true
             }
         }
-        return false
+        false
     }
 
     /**
