@@ -103,6 +103,15 @@ internal class NoDataCappedLoadErrorPolicy(
     override fun getMinimumLoadableRetryCount(dataType: Int): Int =
         delegate.getMinimumLoadableRetryCount(dataType)
 
+    // Manager fix (Muse 1): media3 1.4.1's LoadErrorHandlingPolicy has a third abstract
+    // member; the class as committed did not implement it and :player failed to compile.
+    // Fallback selection is the delegate's business, unchanged.
+    override fun getFallbackSelectionFor(
+        fallbackOptions: LoadErrorHandlingPolicy.FallbackOptions,
+        loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo,
+    ): LoadErrorHandlingPolicy.FallbackSelection? =
+        delegate.getFallbackSelectionFor(fallbackOptions, loadErrorInfo)
+
     override fun getRetryDelayMsFor(
         loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo,
     ): Long {
